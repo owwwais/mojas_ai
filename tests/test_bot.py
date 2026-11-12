@@ -306,6 +306,38 @@ class BotTests(unittest.TestCase):
         raw = b'<rss><channel><item><title>External</title><link>https://example.org/news/1</link></item></channel></rss>'
         self.assertEqual(len(parse_feed(raw, self.now)), 1)
 
+    def test_news_button_and_persistent_keyboard(self):
+        from bot import Services
+        service = Services(self.c)
+        captured = []
+        service.telegram = lambda method, payload: captured.append(payload)
+        service.send("hello")
+        self.assertTrue(captured[0]["reply_markup"]["is_persistent"])
+        self.receive("📰 آخر الأخبار")
+        self.assertEqual(self.db.execute("SELECT kind FROM jobs").fetchone()[0], "news")
+
+    def test_source_check_buttons_and_duplicate_requests(self):
+        self.s.items = [self.article()]
+        self.receive("🗂 المصادر الحالية")
+        self.assertIn("يمن مونيتور", self.s.sent[-1])
+        self.receive("🔎 فحص المصادر", 2)
+        self.receive("🔎 فحص المصادر", 3)
+        self.assertEqual(self.s.feed_calls, 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM jobs").fetchone()[0], 1)
+        process_requests(self.db, self.s, self.now, self.c)
+        self.assertIn("✅ 0", self.s.sent[-1])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM articles").fetchone()[0], 0)
+
+    def test_source_check_failure_and_empty(self):
+        self.receive("/checksources")
+        self.s.fail_feed = True
+        process_requests(self.db, self.s, self.now, self.c)
+        self.assertIn("❌ 0", self.s.sent[-1])
+        self.s.fail_feed = False
+        self.receive("/checksources", 2)
+        process_requests(self.db, self.s, self.now, self.c)
+        self.assertIn("فارغة", self.s.sent[-1])
+
     def test_receiver_is_responsive_during_blocked_worker(self):
         entered, release = threading.Event(), threading.Event()
         errors = []
