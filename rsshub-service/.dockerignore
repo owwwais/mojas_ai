@@ -1,0 +1,6 @@
+.env
+.env.*
+*token*.txt
+.git
+exports
+__pycache__

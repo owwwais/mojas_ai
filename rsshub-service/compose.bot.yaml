@@ -1,0 +1,27 @@
+# Run from rsshub-service: docker compose -f compose.yaml -f compose.bot.yaml ...
+services:
+  yemenbrief:
+    build:
+      context: ..
+    restart: unless-stopped
+    init: true
+    env_file: ../.env
+    environment:
+      DATABASE_PATH: /app/data/news.db
+      RSSHUB_BASE_URL: http://rsshub:1200
+      POLL_SECONDS: "900"
+    depends_on:
+      rsshub:
+        condition: service_healthy
+    volumes:
+      - news_data:/app/data
+      - ./import_sources.py:/app/import_sources.py:ro
+      - ./exports/bot-feeds.json:/app/rsshub-feeds.json:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+volumes:
+  news_data:
+    name: ${NEWS_DATA_VOLUME:-yemnews_news_data}

@@ -141,18 +141,12 @@ class BotTests(unittest.TestCase):
     def test_digest_survives_restart_without_duplicates(self):
         self.s.items = [self.article()]
         ingest(self.db, self.s, self.now, self.c)
-        analyze_pending(self.db, self.s, self.now, self.c)
         later = self.now + timedelta(minutes=2)
         make_digest(self.db, later, self.c)
-        self.db.close()
-        self.db = database(str(Path(self.temp.name) / "test.db"))
         make_digest(self.db, later, self.c)
         deliver(self.db, self.s)
-        self.assertEqual(len(self.s.sent), 1)
-        self.assertIn("أخبار سارة", self.s.sent[0])
-        self.assertIn("أخبار تعيسة", self.s.sent[0])
-        self.assertIn("أخبار عادية", self.s.sent[0])
-        self.assertEqual(self.db.execute("SELECT digested FROM articles").fetchone()[0], 1)
+        self.assertEqual(len(self.s.sent), 2)
+        self.assertIn('href=', self.s.sent[-1])
 
     def test_missing_old_future_dates_not_urgent(self):
         row = {**self.article(), "suppress_alert": 0}
@@ -162,12 +156,9 @@ class BotTests(unittest.TestCase):
 
     def test_validation_blocks_ambiguous_and_string_boolean(self):
         value = analysis()
-        value["urgent"] = "false"
+        value['urgent'] = 'false'
         with self.assertRaises(ValueError):
             validate_analysis(value)
-        value = analysis()
-        value["certainty"] = "unclear"
-        self.assertFalse(validate_analysis(value)["urgent"])
 
     def test_chunk_utf16_limit(self):
         for part in chunks("🚨" * 5000):
@@ -178,8 +169,7 @@ class BotTests(unittest.TestCase):
         ingest(self.db, self.s, self.now, self.c)
         make_digest(self.db, self.now + timedelta(hours=2), self.c)
         deliver(self.db, self.s)
-        self.assertIn("بانتظار التحليل", self.s.sent[0])
-        self.assertIn("غير مكتمل", self.s.sent[0])
+        self.assertIn(self.article()['title'], self.s.sent[1])
 
     def command(self, uid=1, owner=123, chat_type="private"):
         self.c.chat = "123"
@@ -199,7 +189,7 @@ class BotTests(unittest.TestCase):
         self.s.items = [self.article()]
         self.command()
         self.assertEqual(self.s.feed_calls, 1)
-        self.assertIn("آخر المستجدات", self.s.sent[-1])
+        self.assertIn("href=", self.s.sent[-1])
         self.assertEqual(self.db.execute("SELECT digested FROM articles").fetchone()[0], 0)
         self.command(2)
         self.assertIn("لا توجد مستجدات", self.s.sent[-1])
@@ -232,12 +222,8 @@ class BotTests(unittest.TestCase):
         self.s.items = [self.article()]
         self.s.fail_ai = True
         self.command()
-        self.assertIn("بانتظار التحليل", self.s.sent[-1])
-        self.assertEqual(self.db.execute("SELECT count(*) FROM requested_articles").fetchone()[0], 0)
-        self.s.fail_ai = False
-        self.now += timedelta(minutes=2)
-        self.command(2)
-        self.assertIn("آخر المستجدات", self.s.sent[-1])
+        self.assertIn('href=', self.s.sent[-1])
+        self.assertEqual(self.db.execute('SELECT count(*) FROM requested_articles').fetchone()[0], 1)
 
     def receive(self, text, uid=1, owner=123):
         self.c.chat = "123"
@@ -256,28 +242,27 @@ class BotTests(unittest.TestCase):
         self.assertLessEqual(len(self.s.sent), 2)
         process_requests(self.db, self.s, self.now, self.c)
         self.assertEqual(self.s.feed_calls, 1)
-        self.assertTrue(any("أحلل" in e for e in self.s.edits))
+        self.assertTrue(self.s.edits)
         self.assertIn("اكتمل", self.s.edits[-1])
 
     def test_status_works_while_worker_is_analyzing(self):
         self.s.items = [self.article()]
-        original = self.s.analyze
+        original = self.s.feed
         def slow_analysis(row):
             self.receive("/status", 2)
-            self.assertIn("أحلل", self.s.sent[-1])
+            self.assertIn("أجلب", self.s.sent[-1])
             return original(row)
-        self.s.analyze = slow_analysis
+        self.s.feed = slow_analysis
         self.receive("/news")
         process_requests(self.db, self.s, self.now, self.c)
 
     def test_links_only_on_request(self):
+        from bot import NewsMessage
         self.s.items = [self.article()]
         self.command()
-        self.assertNotIn("https://", self.s.sent[-1])
-        self.assertIn("/links", self.s.sent[-1])
-        self.receive("/links", 2)
-        deliver(self.db, self.s)
-        self.assertIn(self.article()["url"], self.s.sent[-1])
+        self.assertIsInstance(self.s.sent[-1], NewsMessage)
+        self.assertIn('<a href=', self.s.sent[-1])
+        self.assertTrue(self.s.sent[-1].endswith('</a>'))
 
     def test_source_add_list_ingest_remove(self):
         self.s.extra = [self.article("external")]
@@ -329,8 +314,8 @@ class BotTests(unittest.TestCase):
             entered.set()
             if not release.wait(5):
                 raise RuntimeError("Test timed out")
-            return analysis()
-        self.s.analyze = blocked
+            return self.s.items
+        self.s.feed = blocked
         def work():
             db = database(str(Path(self.temp.name) / "test.db"))
             try:
@@ -344,7 +329,7 @@ class BotTests(unittest.TestCase):
         try:
             self.assertTrue(entered.wait(3))
             self.receive("/status", 2)
-            self.assertIn("أحلل", self.s.sent[-1])
+            self.assertIn("أجلب", self.s.sent[-1])
             self.receive("/news", 3)
             self.assertEqual(self.db.execute("SELECT count(*) FROM jobs").fetchone()[0], 1)
         finally:

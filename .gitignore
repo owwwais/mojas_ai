@@ -4,3 +4,8 @@ __pycache__/
 *.pyc
 .venv/
 *.log
+.env.*
+!.env.example
+*token*.txt
+*Token*.txt
+rsshub-service/github-upload/
