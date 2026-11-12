@@ -260,8 +260,11 @@ class Services:
         return result["result"]
 
     def send(self, text):
-        return self.telegram("sendMessage", {"chat_id": self.c.chat, "text": text, "parse_mode": "HTML" if isinstance(text, NewsMessage) else None,
-                      "link_preview_options": {"is_disabled": True}, "protect_content": True})
+        payload = {"chat_id": self.c.chat, "text": str(text),
+                   "link_preview_options": {"is_disabled": True}, "protect_content": True}
+        if isinstance(text, NewsMessage):
+            payload["parse_mode"] = "HTML"
+        return self.telegram("sendMessage", payload)
 
 
 def database(path):
@@ -382,10 +385,12 @@ def ingest(db, services, now, c):
     return failures
 
 
-def analyze_pending(db, services, now, c, progress=None):
+def analyze_pending(db, services, now, c, progress=None, between_articles=None):
     rows = db.execute("""SELECT * FROM articles WHERE analysis IS NULL AND (digested=0 OR published>=?)
                          AND retry_at<=? ORDER BY seen DESC LIMIT 20""", (now.timestamp() - c.urgent_age * 3600, now.timestamp())).fetchall()
     for index, row in enumerate(rows):
+        if between_articles:
+            between_articles()
         if progress:
             progress(f"🧠 أحلل الأخبار الآن: {index + 1} من {len(rows)}. لا حاجة لتكرار الطلب.")
         try:
@@ -459,7 +464,14 @@ def requested_digest(db, services, now, c, progress=None):
     rows = db.execute("""SELECT * FROM articles WHERE COALESCE(published,seen) BETWEEN ? AND ?
         AND id NOT IN (SELECT article_id FROM requested_articles) ORDER BY COALESCE(published,seen) DESC""",
         (now.timestamp() - c.lookback * 3600, now.timestamp())).fetchall()
-    messages = [article_message(r) for r in rows] or ["لا توجد مستجدات جديدة منذ آخر طلب لك."]
+    messages = [article_message(r) for r in rows]
+    if not rows:
+        rows = db.execute("""SELECT * FROM articles WHERE COALESCE(published,seen) BETWEEN ? AND ?
+            ORDER BY COALESCE(published,seen) DESC LIMIT 10""",
+            (now.timestamp() - c.lookback * 3600, now.timestamp())).fetchall()
+        messages = ["لا توجد مستجدات جديدة منذ آخر طلب لك؛ هذه أحدث الأخبار المتاحة مجددًا." if rows
+                    else "لا توجد أخبار ضمن الفترة المحددة حاليًا."]
+        messages.extend(article_message(r) for r in rows)
     if failures:
         messages.append("⚠️ تعذر تحديث بعض المصادر؛ النتيجة قد تكون غير مكتملة.")
     return messages, [r["id"] for r in rows]
@@ -477,6 +489,8 @@ def receive_requests(db, services, now, c):
         chat = message.get("chat", {})
         owner = (chat.get("type") == "private" and str(chat.get("id")) == c.chat
                  and str(message.get("from", {}).get("id")) == c.chat)
+        if message.get("text"):
+            LOG.info("Telegram message received: owner=%s private=%s", owner, chat.get("type") == "private")
         key = f"reply:{uid}"
         status_job = None
         direct_reply = None
@@ -632,7 +646,8 @@ def listen(c, stop):
             try:
                 receive_requests(db, services, datetime.now(UTC), c)
             except Exception as exc:
-                LOG.warning("Telegram updates failed (%s)", type(exc).__name__)
+                LOG.warning("Telegram updates failed (%s): %s", type(exc).__name__,
+                            str(exc) if isinstance(exc, RuntimeError) else "Check configuration")
             stop.wait(2)
     finally:
         db.close()
@@ -668,6 +683,12 @@ def run(c, once=False):
     services = Services(c)
     with single_instance(c.database):
         LOG.info("Bot started; morning=%s night=%s UTC%+g", c.morning, c.night, c.offset)
+        LOG.info("Release: news-response-fix-1; Telegram polling enabled")
+        try:
+            services.send("✅ تم تشغيل تحديث البوت. أرسل /news لجلب الأخبار.")
+            LOG.info("Startup message delivered")
+        except Exception as exc:
+            LOG.warning("Startup delivery failed: %s", str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__)
         with db:
             # Recover interrupted work; a persisted result only needs delivery.
             db.execute("""UPDATE jobs SET state='queued' WHERE state='running'
@@ -689,7 +710,8 @@ def run(c, once=False):
                     except Exception as exc:
                         LOG.warning("RSS refresh failed (%s)", type(exc).__name__)
                     deliver(db, services)
-                    analyze_pending(db, services, now, c)
+                    analyze_pending(db, services, now, c, between_articles=lambda:
+                                    process_requests(db, services, datetime.now(UTC), c))
                     next_refresh = time.monotonic() + c.poll
                 make_digest(db, datetime.now(UTC), c)
                 deliver(db, services)

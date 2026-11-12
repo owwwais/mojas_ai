@@ -192,7 +192,8 @@ class BotTests(unittest.TestCase):
         self.assertIn("href=", self.s.sent[-1])
         self.assertEqual(self.db.execute("SELECT digested FROM articles").fetchone()[0], 0)
         self.command(2)
-        self.assertIn("لا توجد مستجدات", self.s.sent[-1])
+        self.assertIn("لا توجد مستجدات", self.s.sent[-2])
+        self.assertIn("href=", self.s.sent[-1])
         self.assertEqual(get_meta(self.db, "telegram_offset"), "3")
 
     def test_request_ignores_other_users_and_groups(self):
