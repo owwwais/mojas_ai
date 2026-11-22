@@ -11,7 +11,7 @@ from bot import (Config, UTC, analyze_pending, chunks, database, deliver, eligib
 
 
 def analysis(**overrides):
-    return dict(category="good", summary="أعلن الجيش استعادة منطقة بحسب المصدر.", urgent=True,
+    return dict(relevant=True, category="good", summary="أعلن الجيش استعادة منطقة بحسب المصدر.", urgent=True,
                 event_type="territory", certainty="claimed", reason="تغير السيطرة", event_key="استعادة منطقة", **overrides)
 
 
@@ -141,18 +141,46 @@ class BotTests(unittest.TestCase):
     def test_digest_survives_restart_without_duplicates(self):
         self.s.items = [self.article()]
         ingest(self.db, self.s, self.now, self.c)
+        analyze_pending(self.db, self.s, self.now, self.c)
         later = self.now + timedelta(minutes=2)
         make_digest(self.db, later, self.c)
         make_digest(self.db, later, self.c)
         deliver(self.db, self.s)
-        self.assertEqual(len(self.s.sent), 2)
-        self.assertIn('href=', self.s.sent[-1])
+        self.assertEqual(len(self.s.sent), 3)
+        self.assertIn('href=', self.s.sent[0])
 
     def test_missing_old_future_dates_not_urgent(self):
         row = {**self.article(), "suppress_alert": 0}
         for stamp in (None, self.now.timestamp() - 20000, self.now.timestamp() + 100):
             row["published"] = stamp
             self.assertFalse(eligible_alert(row, analysis(), self.now, self.c))
+
+    def test_sections_merge_sources_and_skip_irrelevant(self):
+        from bot import digest_sections
+        event = analysis()
+        rows = [dict(self.article(), source=src, analysis=json.dumps(event))
+                for src in ("المصدر الأول", "المصدر الثاني")]
+        rows.append(dict(self.article(), source="دعاية", analysis=json.dumps(dict(event, relevant=False))))
+        messages = digest_sections(rows, "صباحي")
+        self.assertEqual(len(messages), 3)
+        self.assertEqual(messages[0].count(event["summary"]), 1)
+        self.assertEqual(messages[0].count("<a "), 2)
+        self.assertNotIn("دعاية", "".join(messages))
+
+    def test_delete_only_after_24_hours_and_restart(self):
+        from bot import Services, expire_messages
+        svc = Services(self.c)
+        svc.db = self.db
+        sent = int(self.now.timestamp())
+        with patch.object(svc, "telegram", return_value={"message_id": 88, "date": sent}):
+            svc.send("موجز")
+        self.db.close()
+        self.db = database(str(Path(self.temp.name) / "test.db"))
+        with patch.object(svc, "telegram") as api:
+            expire_messages(self.db, svc, self.now + timedelta(hours=23, minutes=59))
+            api.assert_not_called()
+            expire_messages(self.db, svc, self.now + timedelta(hours=24))
+            api.assert_called_once_with("deleteMessage", {"chat_id": self.c.chat, "message_id": 88})
 
     def test_validation_blocks_ambiguous_and_string_boolean(self):
         value = analysis()
@@ -169,7 +197,8 @@ class BotTests(unittest.TestCase):
         ingest(self.db, self.s, self.now, self.c)
         make_digest(self.db, self.now + timedelta(hours=2), self.c)
         deliver(self.db, self.s)
-        self.assertIn(self.article()['title'], self.s.sent[1])
+        self.assertIn('Gemini', self.s.sent[-1])
+        self.assertEqual(self.db.execute('SELECT digested FROM articles').fetchone()[0], 0)
 
     def command(self, uid=1, owner=123, chat_type="private"):
         self.c.chat = "123"
@@ -189,11 +218,10 @@ class BotTests(unittest.TestCase):
         self.s.items = [self.article()]
         self.command()
         self.assertEqual(self.s.feed_calls, 1)
-        self.assertIn("href=", self.s.sent[-1])
+        self.assertIn("href=", self.s.sent[-3])
         self.assertEqual(self.db.execute("SELECT digested FROM articles").fetchone()[0], 0)
         self.command(2)
-        self.assertIn("لا توجد مستجدات", self.s.sent[-2])
-        self.assertIn("href=", self.s.sent[-1])
+        self.assertFalse(any("href=" in part for part in self.s.sent[-3:]))
         self.assertEqual(get_meta(self.db, "telegram_offset"), "3")
 
     def test_request_ignores_other_users_and_groups(self):
@@ -211,7 +239,7 @@ class BotTests(unittest.TestCase):
         self.s.fail_send = False
         self.command()
         self.assertEqual(self.s.feed_calls, 1)
-        self.assertEqual(len(self.s.sent), 1)
+        self.assertEqual(len(self.s.sent), 3)
 
     def test_request_does_not_claim_no_news_when_feed_fails(self):
         self.s.fail_feed = True
@@ -223,8 +251,8 @@ class BotTests(unittest.TestCase):
         self.s.items = [self.article()]
         self.s.fail_ai = True
         self.command()
-        self.assertIn('href=', self.s.sent[-1])
-        self.assertEqual(self.db.execute('SELECT count(*) FROM requested_articles').fetchone()[0], 1)
+        self.assertIn('Gemini', self.s.sent[-1])
+        self.assertEqual(self.db.execute('SELECT count(*) FROM requested_articles').fetchone()[0], 0)
 
     def receive(self, text, uid=1, owner=123):
         self.c.chat = "123"
@@ -262,8 +290,8 @@ class BotTests(unittest.TestCase):
         self.s.items = [self.article()]
         self.command()
         self.assertIsInstance(self.s.sent[-1], NewsMessage)
-        self.assertIn('<a href=', self.s.sent[-1])
-        self.assertTrue(self.s.sent[-1].endswith('</a>'))
+        self.assertIn('<a href=', self.s.sent[-3])
+        self.assertTrue(self.s.sent[-3].endswith('</a>'))
 
     def test_source_add_list_ingest_remove(self):
         self.s.extra = [self.article("external")]
