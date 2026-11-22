@@ -124,7 +124,7 @@ def serve(path, port):
                 with closing(sqlite3.connect(path, timeout=5)) as db:
                     info = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('ai_state','ai_verified_by','ai_http_status')"))
                 state = info.get("ai_state", "starting")
-                body = {"state": state}
+                body = {"provider": "groq", "state": state}
                 if state == "ok":
                     body["verified_by"] = info.get("ai_verified_by")
                 elif info.get("ai_http_status"):

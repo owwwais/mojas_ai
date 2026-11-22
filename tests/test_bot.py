@@ -142,14 +142,14 @@ class BotTests(unittest.TestCase):
         self.assertIsNotNone(self.db.execute("SELECT analysis FROM articles").fetchone()[0])
 
     def test_batch_matches_out_of_order_ids_and_shared_quota_backoff(self):
-        from bot import GeminiError, Services
+        from bot import GroqError, Services
         self.s.items = [self.article(str(i)) for i in range(4)]
         ingest(self.db, self.s, self.now, self.c)
         self.c.key = "test"
         service = Services(self.c)
         items = [dict(analysis(), id=i, summary=str(i)) for i in reversed(range(4))]
-        response = {"candidates": [{"content": {"parts": [{"text": json.dumps(items)}]}}]}
-        with patch("bot.request", side_effect=GeminiError("quota", 90)) as call:
+        response = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"items": items})}}]}
+        with patch("bot.request", side_effect=GroqError("quota", 90)) as call:
             analyze_pending(self.db, service, self.now, self.c)
             analyze_pending(self.db, service, self.now + timedelta(seconds=30), self.c)
             self.assertEqual(call.call_count, 1)
@@ -158,8 +158,25 @@ class BotTests(unittest.TestCase):
             result = service.analyze_batch([{"id":i} for i in range(4)], {}, self.c.model)
             self.assertEqual([i["summary"] for i in result], ["0","1","2","3"])
             self.assertEqual(call.call_count, 1)
-        with patch("bot.request", return_value=b'{"candidates":[]}'), self.assertRaises(GeminiError):
+            url, payload, headers = call.call_args.args
+            self.assertEqual(url, "https://api.groq.com/openai/v1/chat/completions")
+            self.assertEqual(headers, {"Authorization": "Bearer test"})
+            self.assertTrue(payload["response_format"]["json_schema"]["strict"])
+        with patch("bot.request", return_value=b'{"choices":[]}'), self.assertRaises(GroqError):
             service.analyze_batch([{"id":0}], {}, self.c.model)
+
+    def test_migrating_gemini_preserves_analyzed_news_and_ignores_old_model(self):
+        from bot import active_model, set_meta
+        self.s.items = [self.article()]
+        ingest(self.db, self.s, self.now, self.c)
+        analyze_pending(self.db, self.s, self.now, self.c)
+        with self.db:
+            set_meta(self.db, "gemini_model", "gemini-test")
+            set_meta(self.db, "decision_engine", "gemini-digest-v1")
+        self.db.close()
+        self.db = database(str(Path(self.temp.name) / "test.db"))
+        self.assertEqual(active_model(self.db, self.c), "openai/gpt-oss-120b")
+        self.assertEqual(self.db.execute("SELECT COUNT(analysis) FROM articles").fetchone()[0], 1)
 
     def test_digest_survives_restart_without_duplicates(self):
         self.s.items = [self.article()]
@@ -217,11 +234,11 @@ class BotTests(unittest.TestCase):
     def test_model_change_is_validated_and_persistent(self):
         self.c.key = "example"
         with patch("bot.check_generation", return_value=analysis()):
-            self.receive("/model gemini-test")
-        self.assertEqual(get_meta(self.db, "gemini_model"), "gemini-test")
+            self.receive("/model org/test-model")
+        self.assertEqual(get_meta(self.db, "groq_model"), "org/test-model")
         with patch("bot.request", side_effect=RuntimeError):
-            self.receive("/model gemini-unavailable", uid=2)
-        self.assertEqual(get_meta(self.db, "gemini_model"), "gemini-test")
+            self.receive("/model org/unavailable", uid=2)
+        self.assertEqual(get_meta(self.db, "groq_model"), "org/test-model")
 
     def test_validation_blocks_ambiguous_and_string_boolean(self):
         value = analysis()
@@ -238,7 +255,7 @@ class BotTests(unittest.TestCase):
         ingest(self.db, self.s, self.now, self.c)
         make_digest(self.db, self.now + timedelta(hours=2), self.c)
         deliver(self.db, self.s)
-        self.assertIn('Gemini', self.s.sent[-1])
+        self.assertIn('Groq', self.s.sent[-1])
         self.assertEqual(self.db.execute('SELECT digested FROM articles').fetchone()[0], 0)
 
     def command(self, uid=1, owner=123, chat_type="private"):
@@ -292,7 +309,7 @@ class BotTests(unittest.TestCase):
         self.s.items = [self.article()]
         self.s.fail_ai = True
         self.command()
-        self.assertIn('Gemini', self.s.sent[-1])
+        self.assertIn('Groq', self.s.sent[-1])
         self.assertEqual(self.db.execute('SELECT count(*) FROM requested_articles').fetchone()[0], 0)
         self.assertIn("href=", self.s.sent[-1])
         self.command(2)
@@ -305,12 +322,12 @@ class BotTests(unittest.TestCase):
     def test_payment_required_defers_ai_but_delivers_scheduled_headlines(self):
         from io import BytesIO
         from urllib.error import HTTPError
-        from bot import GeminiError, gemini_http_error
+        from bot import GroqError, groq_http_error
         err = HTTPError("https://example.org", 402, "", {}, BytesIO(b"{}"))
-        self.assertEqual(gemini_http_error(err).code, "billing")
+        self.assertEqual(groq_http_error(err).code, "billing")
         self.s.items = [self.article()]
         ingest(self.db, self.s, self.now, self.c)
-        with patch.object(self.s, "analyze_batch", side_effect=GeminiError("billing", 600)):
+        with patch.object(self.s, "analyze_batch", side_effect=GroqError("billing", 600)):
             analyze_pending(self.db, self.s, self.now, self.c)
         later = self.now + timedelta(minutes=2)
         make_digest(self.db, later, self.c)
