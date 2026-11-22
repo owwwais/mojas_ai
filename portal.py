@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -15,7 +16,29 @@ from urllib.parse import urlsplit
 ASSETS = Path(__file__).with_name("web")
 TYPES = {"index.html":"text/html", "app.css":"text/css", "app.js":"text/javascript",
          "sw.js":"text/javascript", "manifest.webmanifest":"application/manifest+json",
-         "icon192.png":"image/png", "icon512.png":"image/png"}
+         "icon192.png":"image/png", "icon512.png":"image/png",
+         "alexandria-arabic.woff2":"font/woff2", "Alexandria-OFL.txt":"text/plain",
+         "yemen-map.png":"image/png"}
+
+
+def public_origin():
+    """Resolve the private project's public origin without trusting request headers."""
+    for raw in (os.getenv("WEB_BASE_URL"), os.getenv("RAILWAY_PUBLIC_DOMAIN"),
+                "https://mojasai-production.up.railway.app"):
+        value = (raw or "").strip().rstrip("/")
+        if not value or any(char.isspace() for char in value):
+            continue
+        try:
+            addr = urlsplit(value if "://" in value else "https://" + value)
+            if addr.path or addr.query or addr.fragment or addr.username or addr.password:
+                continue
+            if (addr.scheme == "https" and addr.port in (None, 443)
+                    and re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+", addr.netloc.split(":")[0])):
+                return "https://" + addr.netloc
+            if addr.scheme == "http" and addr.hostname in ("localhost", "127.0.0.1") and addr.port:
+                return "http://" + addr.netloc
+        except ValueError:
+            continue
 
 
 def digest(token):
@@ -25,7 +48,7 @@ def digest(token):
 def ticket(db):
     token = secrets.token_urlsafe(32)
     with db:
-        db.execute("DELETE FROM web_tokens WHERE expires<=? OR kind='ticket'", (time.time(),))
+        db.execute("DELETE FROM web_tokens WHERE expires<=?", (time.time(),))
         db.execute("INSERT INTO web_tokens VALUES (?,'ticket',?)", (digest(token), time.time()+300))
     return token
 

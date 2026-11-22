@@ -694,12 +694,9 @@ def receive_requests(db, services, now, c):
             text = message.get("text", "")
             text = BUTTONS.get(text.strip(), text)
             if text.strip() == "/web":
-                host = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
-                base = os.getenv("WEB_BASE_URL") or ("https://" + host if host else "")
-                if base.startswith("https://") or base.startswith("http://localhost:"):
-                    direct_reply = "رابطك الخاص لفتح مِرقاب صالح لخمس دقائق.\n" + base.rstrip("/") + "/#login=" + portal.ticket(db)
-                else:
-                    direct_reply = "فعّل Generate Domain في إعدادات Networking لخدمة البوت على Railway ثم أعد فتح مِرقاب."
+                link = portal.public_origin() + "/#login=" + portal.ticket(db)
+                direct_reply = NewsMessage(f'<a href="{escape(link, quote=True)}">افتح مِرقاب ←</a>\n'
+                                           "رابط دخول خاص، صالح لخمس دقائق ويُستخدم مرة واحدة.")
             elif text.strip() == "/clearbot":
                 with db:
                     queue_cleanup(db, c.chat)

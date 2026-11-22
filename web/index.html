@@ -1,7 +1,58 @@
 <!doctype html>
-<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#143e39"><meta name="description" content="مِرقاب، نشرتك الشخصية لأخبار اليمن"><title>مِرقاب | أخبار اليمن</title><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon192.png"><link rel="apple-touch-icon" href="/icon192.png"><link rel="stylesheet" href="/app.css"><script type="module" src="/app.js"></script></head>
-<body><header><div class="wrap mast"><div class="brand"><img src="/icon192.png" width="42" height="42" alt=""><strong>مِرقاب</strong></div><small>صحيفة اليمن الشخصية</small><button id="install" hidden>تثبيت التطبيق ↓</button></div></header>
-<main class="wrap"><section class="intro"><div><div class="date" id="date"></div><h1>المشهد اليمني<span>.</span></h1></div><button id="refresh" hidden>↻ تحديث الأخبار</button></section>
-<section id="notice" class="notice" aria-live="polite"><div class="stamp" aria-hidden="true">مِ</div><div><h2 id="noticeTitle">جارٍ فتح النشرة…</h2><p id="noticeText"></p></div></section>
-<section id="reader" hidden><nav aria-label="أقسام النشرة" id="filters"></nav><div id="grid" class="grid"></div><p id="empty" hidden>لا توجد أخبار في هذا القسم حاليًا.</p></section>
-<footer><b>مِرقاب</b><span>أخبار اليمن من مصادر نشرتك</span></footer></main></body></html>
+<html lang="ar" dir="rtl" data-type="software">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#101e29">
+  <meta name="page-type" content="software">
+  <meta name="site-kind" content="software">
+  <meta name="description" content="مِرقاب، نشرتك الخاصة لأخبار اليمن">
+  <title>مِرقاب | أخبار اليمن</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon192.png">
+  <link rel="apple-touch-icon" href="/icon192.png">
+  <link rel="preload" href="/alexandria-arabic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="mast">
+    <div class="wrap mast-inner">
+      <div class="brand"><img src="/icon192.png" alt="" width="46" height="46"><b>مِرقاب</b><span>نشرة اليمن</span></div>
+      <div class="tools"><button id="install" hidden>تثبيت التطبيق</button><button id="refresh" hidden><span aria-hidden="true">⟳</span> تحديث النشرة</button></div>
+    </div>
+  </header>
+  <main>
+    <section class="cover" aria-labelledby="headline">
+      <div class="wrap cover-inner">
+        <div class="cover-copy" data-enter>
+          <div class="date"><i aria-hidden="true"></i><time id="date"></time></div>
+          <h1 id="headline">المشهد <em>اليمني</em></h1>
+          <p>آخر أخبار اليمن من مصادرك، في نشرة واحدة.</p>
+        </div>
+        <div class="atlas" aria-hidden="true"><div class="rings"></div><img src="/yemen-map.png" alt="" width="1030" height="604"></div>
+      </div>
+    </section>
+    <div class="wrap content">
+      <section id="notice" class="notice" aria-labelledby="noticeTitle">
+        <div class="notice-mark" aria-hidden="true"><img src="/icon192.png" alt="" width="52" height="52"></div>
+        <div class="notice-body">
+          <h2 id="noticeTitle" role="status">جارٍ فتح النشرة…</h2>
+          <p id="noticeText"></p>
+          <form id="loginForm" hidden>
+            <label for="loginLink">رابط الدخول من البوت</label>
+            <div class="form-row"><input id="loginLink" dir="ltr" type="text" autocomplete="off" spellcheck="false" placeholder="https://…/#login=…" required><button class="primary" type="submit">فتح النشرة</button></div>
+          </form>
+        </div>
+      </section>
+      <section id="reader" aria-labelledby="newsTitle" hidden>
+        <div class="section-heading"><h2 id="newsTitle">آخر المستجدات</h2><span id="count" role="status"></span></div>
+        <nav aria-label="تصفية الأخبار" id="filters"></nav>
+        <div id="grid" class="grid"></div>
+        <p id="empty" hidden>لا توجد أخبار في هذا القسم حاليًا.</p>
+      </section>
+      <footer><div class="brand"><img src="/icon192.png" alt="" width="28" height="28"><b>مِرقاب</b></div><span>التوقيت المحلي لليمن</span></footer>
+    </div>
+  </main>
+</body>
+</html>

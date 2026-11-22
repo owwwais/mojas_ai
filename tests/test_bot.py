@@ -303,6 +303,15 @@ class BotTests(unittest.TestCase):
         self.receive("/news")
         process_requests(self.db, self.s, self.now, self.c)
 
+    def test_web_button_issues_link_for_owner_without_domain_settings(self):
+        from bot import NewsMessage
+        with patch.dict("os.environ", {}, clear=True):
+            self.receive("/web", owner=987)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM web_tokens").fetchone()[0], 0)
+            self.receive("◈ افتح مِرقاب", 2)
+        self.assertIsInstance(self.s.sent[-1], NewsMessage)
+        self.assertIn('href="https://mojasai-production.up.railway.app/#login=', self.s.sent[-1])
+
     def test_links_only_on_request(self):
         from bot import NewsMessage
         self.s.items = [self.article()]
