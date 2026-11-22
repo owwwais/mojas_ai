@@ -21,11 +21,21 @@ import socket
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler, ProxyHandler
 import xml.etree.ElementTree as ET
 
 UTC = timezone.utc
+RSSHUB_ORIGIN = "https://rsshub-production-497cc30a.up.railway.app"
+X_FEEDS = {
+    f"{RSSHUB_ORIGIN}/twitter/user/{handle}/includeReplies=0&includeRts=0": title
+    for handle, title in (
+        ("suhailchannel", "قناة سهيل"),
+        ("TaizTime", "تعز تايم"),
+        ("taha_saleh_taiz", "طه صالح (@taha_saleh_taiz)"),
+        ("FaresALhemyari", "فارس الحميري"),
+    )
+}
 LOG = logging.getLogger("yemenbrief")
 BUTTONS = {
     "📰 آخر الأخبار": "/news", "📊 حالة البوت": "/status",
@@ -170,6 +180,31 @@ class FeedRedirects(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def source_identity(url):
+    base, sep, query = url.partition("?")
+    if base in X_FEEDS and sep and [k for k, _ in parse_qsl(query)] == ["key"]:
+        return base
+    return url.rstrip("/")
+
+
+def source_catalog(db, c):
+    """Keep primary feeds visible even before their first successful refresh."""
+    primary = {c.feed: "يمن مونيتور", "https://yemenshabab.net/rss": "يمن شباب", **X_FEEDS}
+    sources = {}
+    for url, title in primary.items():
+        identity = source_identity(url)
+        sources.setdefault(identity, ("0" if not sources else "أساسي", url, title))
+    for row in db.execute("SELECT id, url, title FROM feeds ORDER BY id"):
+        identity = source_identity(row["url"])
+        if identity not in sources:
+            sources[identity] = (str(row["id"]), row["url"], row["title"])
+        elif identity in X_FEEDS and "?" in row["url"]:
+            # An existing manual subscription may already carry working credentials.
+            ident, _, title = sources[identity]
+            sources[identity] = (ident, row["url"], title)
+    return list(sources.values())
+
+
 def request(url, payload=None, headers=None, public_feed=False):
     """No exception includes a URL: Telegram URLs contain a secret token."""
     hdr = {"User-Agent": "YemenBrief/1.0", **(headers or {})}
@@ -180,7 +215,13 @@ def request(url, payload=None, headers=None, public_feed=False):
     try:
         opener = urlopen
         if public_feed:
-            if trusted_rsshub_feed(url):
+            if source_identity(url) in X_FEEDS:
+                public_feed_url(url)
+                key = os.getenv("RSSHUB_ACCESS_KEY", "").strip()
+                if key:
+                    url = source_identity(url) + "?" + urlencode({"key": key})
+                opener = build_opener(NoRSSHubRedirects()).open
+            elif trusted_rsshub_feed(url):
                 # A trusted local feed must never redirect to another internal service.
                 opener = build_opener(ProxyHandler({}), NoRSSHubRedirects()).open
             else:
@@ -426,11 +467,15 @@ def ingest(db, services, now, c):
     articles = []
     failures = []
     successes = 0
-    feeds = [(c.feed, "يمن مونيتور")] + [(r["url"], r["title"]) for r in db.execute("SELECT * FROM feeds")]
-    for url, title in feeds:
+    initialized_sources = []
+    for ident, url, title in source_catalog(db, c):
         try:
             fetched = services.feed(now) if url == c.feed else services.read_source(url, now)[1]
-            articles.extend({**a, "source": title} for a in fetched)
+            marker = "source_initialized:" + source_identity(url) if ident == "أساسي" else None
+            first_refresh = bool(marker and get_meta(db, marker) is None)
+            if first_refresh:
+                initialized_sources.append(marker)
+            articles.extend({**a, "source": title, "first_refresh": first_refresh} for a in fetched)
             successes += 1
         except Exception as exc:
             LOG.warning("Source refresh failed (%s)", type(exc).__name__)
@@ -439,12 +484,14 @@ def ingest(db, services, now, c):
         raise RuntimeError("All news sources are unavailable")
     first = get_meta(db, "initialized") is None
     with db:
+        for marker in initialized_sources:
+            set_meta(db, marker, now.timestamp())
         for a in articles:
             old = a["published"] is not None and a["published"] < now.timestamp() - c.lookback * 3600
             db.execute("""INSERT OR IGNORE INTO articles
                 (id,title,url,body,published,seen,suppress_alert,digested,source) VALUES (?,?,?,?,?,?,?,?,?)""",
                        (a["id"], a["title"], a["url"], a["body"], a["published"], a["seen"],
-                        int(first or old), int(old), a["source"]))
+                        int(first or old or a["first_refresh"]), int(old), a["source"]))
             if a.get("image_url"):
                 db.execute("UPDATE articles SET image_url=? WHERE id=? AND image_url IS NULL", (a["image_url"], a["id"]))
         if first:
@@ -677,13 +724,15 @@ def receive_requests(db, services, now, c):
                             VALUES (?,'addsource',?,'⏳ استلمت المصدر؛ سأفحص تغذية RSS قبل إضافتها.')""", (uid, parts[1]))
                     status_job = uid
             elif text.strip() in ("/sources", "المصادر"):
-                rows = db.execute("SELECT * FROM feeds ORDER BY id").fetchall()
-                response = "🗂 المصادر\n0 — يمن مونيتور (المصدر الأساسي)\n" + "\n".join(f"{r['id']} — {r['title']}" for r in rows)
+                response = "🗂 المصادر\n" + "\n".join(
+                    f"{title} (أساسي)" if ident in ("0", "أساسي") else f"{ident} — {title}"
+                    for ident, _, title in source_catalog(db, c))
                 response += "\nإضافة: /addsource رابط_RSS\nإزالة مصدر مضاف: /removesource رقمه\nروابط آخر موجز: /links"
                 direct_reply = response
             elif text.strip().startswith("/removesource"):
                 parts = text.strip().split()
-                if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) > 0:
+                if (len(parts) == 2 and parts[1].isdigit() and
+                        parts[1] in {ident for ident, _, _ in source_catalog(db, c) if ident not in ("0", "أساسي")}):
                     with db:
                         removed = db.execute("DELETE FROM feeds WHERE id=?", (int(parts[1]),)).rowcount
                     direct_reply = "✅ أوقفت مراقبة المصدر. الأخبار المحفوظة سابقًا تبقى في السجل." if removed else "لم أجد مصدرًا بهذا الرقم. اعرض /sources."
@@ -781,13 +830,12 @@ def process_requests(db, services, now, c):
 
 
 def check_sources(db, services, now, c, progress):
-    feeds = [("0", c.feed, "يمن مونيتور")]
-    feeds += [(str(r["id"]), r["url"], r["title"]) for r in db.execute("SELECT * FROM feeds ORDER BY id")]
+    feeds = source_catalog(db, c)
     results = ["🔎 نتيجة فحص المصادر — الاتصال وصلاحية RSS، وليس صحة الأخبار:"]
     for index, (ident, url, title) in enumerate(feeds):
         progress(f"🔎 أفحص المصدر {index + 1} من {len(feeds)}: {title}")
         try:
-            articles = services.feed(now) if ident == "0" else services.read_source(url, now)[1]
+            articles = services.feed(now) if url == c.feed else services.read_source(url, now)[1]
             dated = [a["published"] for a in articles if a["published"] is not None]
             if not articles:
                 results.append(f"⚠️ {ident} — {title}: التغذية تعمل لكنها فارغة.")
@@ -804,9 +852,10 @@ def check_sources(db, services, now, c, progress):
 
 
 def add_source(db, services, now, c, url):
-    if url.rstrip("/") == c.feed.rstrip("/") or db.execute("SELECT 1 FROM feeds WHERE url=?", (url,)).fetchone():
+    sources = source_catalog(db, c)
+    if any(source_identity(existing) == source_identity(url) for _, existing, _ in sources):
         return "هذا المصدر موجود بالفعل. اعرض /sources."
-    if db.execute("SELECT count(*) FROM feeds").fetchone()[0] >= 10:
+    if sum(ident not in ("0", "أساسي") for ident, _, _ in sources) >= 10:
         return "بلغت حد 10 مصادر إضافية. احذف أحدها قبل إضافة مصدر جديد."
     title, articles = services.read_source(url, now)
     with db:

@@ -332,6 +332,31 @@ class BotTests(unittest.TestCase):
         self.receive("/addsource https://example.org/feed", owner=999)
         self.assertEqual(self.db.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
 
+    def test_primary_catalog_promotes_existing_private_feed_once(self):
+        from bot import X_FEEDS, add_source, source_catalog
+        url = next(iter(X_FEEDS))
+        saved = url + "?key=test-only"
+        with self.db:
+            self.db.execute("INSERT INTO feeds(url,title) VALUES (?,?)", (saved, "قديم"))
+        sources = source_catalog(self.db, self.c)
+        self.assertEqual(len(sources), 6)
+        self.assertIn(("أساسي", saved, X_FEEDS[url]), sources)
+        self.assertIn("موجود", add_source(self.db, self.s, self.now, self.c, url))
+        self.receive("/sources")
+        self.assertNotIn("test-only", self.s.sent[-1])
+        self.assertIn("يمن شباب", self.s.sent[-1])
+
+    def test_primary_first_success_suppresses_only_initial_items(self):
+        from bot import set_meta
+        with self.db:
+            set_meta(self.db, "initialized", self.now.timestamp())
+        self.s.extra = [self.article("existing")]
+        ingest(self.db, self.s, self.now, self.c)
+        self.s.extra.append(self.article("later"))
+        ingest(self.db, self.s, self.now, self.c)
+        self.assertEqual(dict(self.db.execute("SELECT id,suppress_alert FROM articles")),
+                         {"existing": 1, "later": 0})
+
     def test_private_feed_addresses_rejected(self):
         for address in ("127.0.0.1", "10.0.0.1", "169.254.169.254", "::1"):
             with patch("bot.socket.getaddrinfo", return_value=[(None, None, None, None, (address, 443))]):
