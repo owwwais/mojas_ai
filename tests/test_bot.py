@@ -182,6 +182,24 @@ class BotTests(unittest.TestCase):
             expire_messages(self.db, svc, self.now + timedelta(hours=24))
             api.assert_called_once_with("deleteMessage", {"chat_id": self.c.chat, "message_id": 88})
 
+    def test_clear_only_owner_receipts(self):
+        for chat, mid in [("123", 51), ("999", 52)]:
+            self.db.execute("INSERT INTO expiry VALUES (?,?,?,0)", (chat, mid, 9999999999))
+        self.db.commit()
+        self.receive("/clearbot", owner=999)
+        self.assertEqual(self.db.execute("SELECT min(due) FROM expiry").fetchone()[0], 9999999999)
+        self.receive("/clearbot", uid=2)
+        self.assertEqual([r[0] for r in self.db.execute("SELECT message FROM expiry WHERE due<9999999999")], [51])
+
+    def test_model_change_is_validated_and_persistent(self):
+        self.c.key = "example"
+        with patch("bot.request", return_value=b'{"supportedGenerationMethods":["generateContent"]}'):
+            self.receive("/model gemini-test")
+        self.assertEqual(get_meta(self.db, "gemini_model"), "gemini-test")
+        with patch("bot.request", side_effect=RuntimeError):
+            self.receive("/model gemini-unavailable", uid=2)
+        self.assertEqual(get_meta(self.db, "gemini_model"), "gemini-test")
+
     def test_validation_blocks_ambiguous_and_string_boolean(self):
         value = analysis()
         value['urgent'] = 'false'

@@ -31,6 +31,7 @@ BUTTONS = {
     "🗂 المصادر الحالية": "/sources", "🔎 فحص المصادر": "/checksources",
     "🔗 روابط الأخبار": "/links", "➕ إضافة مصدر": "/addsource",
     "➖ إزالة مصدر": "/removesource", "❓ المساعدة": "/help",
+    "🤖 نموذج Gemini": "/model", "🧹 حذف رسائل البوت": "/clearbot",
 }
 
 
@@ -278,7 +279,8 @@ normal للأخبار المهمة الأخرى بما فيها الخدمات �
         payload = {"systemInstruction": {"parts": [{"text": instruction}]},
                    "contents": [{"parts": [{"text": json.dumps(article, ensure_ascii=False)}]}],
                    "generationConfig": {"responseMimeType": "application/json"}}
-        raw = request(f"https://generativelanguage.googleapis.com/v1beta/models/{self.c.model}:generateContent",
+        model = (get_meta(self.db, "gemini_model") if getattr(self, "db", None) is not None else None) or self.c.model
+        raw = request(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                       payload, {"x-goog-api-key": self.c.key})
         parts = json.loads(raw)["candidates"][0]["content"]["parts"]
         return json.loads("".join(part.get("text", "") for part in parts if not part.get("thought")))
@@ -504,6 +506,33 @@ def expire_messages(db, services, now):
             db.execute("DELETE FROM expiry WHERE chat=? AND message=?", key)
 
 
+def queue_cleanup(db, chat):
+    # Only sendMessage receipts from this private chat enter expiry.
+    db.execute("UPDATE expiry SET due=min(due,?),retry=0 WHERE chat=?", (time.time(), chat))
+
+
+def choose_model(db, config, text):
+    current = get_meta(db, "gemini_model") or config.model
+    parts = text.strip().split()
+    if len(parts) == 1:
+        return f"النموذج الحالي: {current}\nللتغيير اكتب /model ثم اسم النموذج من Google AI Studio. قد يتطلب النموذج المختار فوترة."
+    if len(parts) != 2 or not re.fullmatch(r"gemini-[a-z0-9.-]{1,90}", parts[1]):
+        return "اكتب /model ثم معرّف نموذج Gemini واحد."
+    name = parts[1]
+    if not config.key:
+        return "أضف GEMINI_API_KEY في إعدادات البوت أولًا."
+    try:
+        info = json.loads(request(f"https://generativelanguage.googleapis.com/v1beta/models/{name}",
+                                  headers={"x-goog-api-key": config.key}))
+        if "generateContent" not in info.get("supportedGenerationMethods", []):
+            return f"هذا النموذج لا يدعم توليد المحتوى. النموذج الحالي: {current}"
+    except (RuntimeError, ValueError):
+        return f"تعذر التحقق من النموذج لدى Google. النموذج الحالي: {current}"
+    with db:
+        set_meta(db, "gemini_model", name)
+    return f"✅ النموذج للطلبات القادمة: {name}"
+
+
 def make_digest(db, now, c):
     slot, label = latest_slot(now, c)
     if get_meta(db, "initialized") is None or get_meta(db, "last_slot") == slot.isoformat():
@@ -585,7 +614,12 @@ def receive_requests(db, services, now, c):
         if owner:
             text = message.get("text", "")
             text = BUTTONS.get(text.strip(), text)
-            if text.strip() == "/checksources":
+            if text.strip() == "/clearbot":
+                with db:
+                    queue_cleanup(db, c.chat)
+            elif text.split()[:1] == ["/model"]:
+                direct_reply = choose_model(db, c, text)
+            elif text.strip() == "/checksources":
                 active = db.execute("SELECT stage FROM jobs WHERE kind='checksources' AND state IN ('queued','running') LIMIT 1").fetchone()
                 if active:
                     direct_reply = active[0]
@@ -817,6 +851,10 @@ def run(c, once=False):
             LOG.warning("Startup delivery failed: %s", str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__)
         with db:
             # Recover interrupted work; a persisted result only needs delivery.
+            cleanup_marker = "cleanup-request-20261122:" + c.chat
+            if get_meta(db, cleanup_marker) is None:
+                queue_cleanup(db, c.chat)
+                set_meta(db, cleanup_marker, "queued")
             db.execute("""UPDATE jobs SET state='queued' WHERE state='running'
                 AND NOT EXISTS (SELECT 1 FROM outbox WHERE id LIKE 'request:' || jobs.id || ':%')""")
         stop = threading.Event()
