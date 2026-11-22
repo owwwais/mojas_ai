@@ -122,11 +122,13 @@ def serve(path, port):
             if resource == "/health/ai":
                 # A passive observation of the worker. Polling never invokes Google or reveals articles.
                 with closing(sqlite3.connect(path, timeout=5)) as db:
-                    info = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('ai_state','ai_verified_by')"))
+                    info = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('ai_state','ai_verified_by','ai_http_status')"))
                 state = info.get("ai_state", "starting")
                 body = {"state": state}
                 if state == "ok":
                     body["verified_by"] = info.get("ai_verified_by")
+                elif info.get("ai_http_status"):
+                    body["provider_http"] = int(info["ai_http_status"])
                 return self.reply(200 if state == "ok" else 503, json.dumps(body).encode())
             if resource == "/api/news":
                 cookie = SimpleCookie()
