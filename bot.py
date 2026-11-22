@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import portal
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,7 @@ BUTTONS = {
     "🔗 روابط الأخبار": "/links", "➕ إضافة مصدر": "/addsource",
     "➖ إزالة مصدر": "/removesource", "❓ المساعدة": "/help",
     "🤖 نموذج Gemini": "/model", "🧹 حذف رسائل البوت": "/clearbot",
+    "◈ افتح مِرقاب": "/web",
 }
 
 
@@ -195,6 +197,30 @@ def request(url, payload=None, headers=None, public_feed=False):
         raise RuntimeError("Network request failed; will retry on next cycle") from None
 
 
+class FeedImage(HTMLParser):
+    image = None
+    def handle_starttag(self, tag, attrs):
+        if tag == "img" and not self.image:
+            attr = dict(attrs)
+            self.image = attr.get("data-src") or attr.get("src")
+
+
+def feed_image(node, html, base):
+    from urllib.parse import urljoin
+    urls = [n.get("url") for n in node.iter() if
+            n.tag in ("{http://search.yahoo.com/mrss/}thumbnail", "{http://search.yahoo.com/mrss/}content", "enclosure")
+            and (n.get("type","").startswith("image/") or
+                 (n.tag != "enclosure" and not n.get("type") and n.get("medium","image") == "image"))]
+    parser = FeedImage()
+    parser.feed(html or "")
+    for value in urls + [parser.image]:
+        if value:
+            url = urljoin(base, value)
+            if url.startswith("https://") and len(url) <= 2048:
+                return url
+    return None
+
+
 def parse_feed(raw, now):
     if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
         raise ValueError("Unsupported XML declarations")
@@ -222,6 +248,7 @@ def parse_feed(raw, now):
         content = node.findtext("{http://purl.org/rss/1.0/modules/content/}encoded")
         text = plain(content or node.findtext("description") or title)[:18000]
         articles.append({"id": sha256(link.encode()).hexdigest(), "title": title, "url": link,
+                         "image_url": feed_image(node, content or node.findtext("description"), link),
                          "body": text, "published": published, "seen": now.timestamp()})
     return articles
 
@@ -332,6 +359,9 @@ def database(path):
     if "html" not in {r[1] for r in db.execute("PRAGMA table_info(outbox)")}:
         db.execute("ALTER TABLE outbox ADD COLUMN html INTEGER NOT NULL DEFAULT 0")
         db.commit()
+    db.execute("CREATE TABLE IF NOT EXISTS web_tokens(hash TEXT PRIMARY KEY, kind TEXT, expires REAL)")
+    if "image_url" not in {r[1] for r in db.execute("PRAGMA table_info(articles)")}:
+        db.execute("ALTER TABLE articles ADD COLUMN image_url TEXT")
     job_columns = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
     for name, declaration in (("kind", "TEXT NOT NULL DEFAULT 'news'"), ("argument", "TEXT NOT NULL DEFAULT ''")):
         if name not in job_columns:
@@ -415,6 +445,8 @@ def ingest(db, services, now, c):
                 (id,title,url,body,published,seen,suppress_alert,digested,source) VALUES (?,?,?,?,?,?,?,?,?)""",
                        (a["id"], a["title"], a["url"], a["body"], a["published"], a["seen"],
                         int(first or old), int(old), a["source"]))
+            if a.get("image_url"):
+                db.execute("UPDATE articles SET image_url=? WHERE id=? AND image_url IS NULL", (a["image_url"], a["id"]))
         if first:
             set_meta(db, "initialized", now.timestamp())
             set_meta(db, "last_slot", latest_slot(now, c)[0].isoformat())
@@ -614,7 +646,14 @@ def receive_requests(db, services, now, c):
         if owner:
             text = message.get("text", "")
             text = BUTTONS.get(text.strip(), text)
-            if text.strip() == "/clearbot":
+            if text.strip() == "/web":
+                host = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
+                base = os.getenv("WEB_BASE_URL") or ("https://" + host if host else "")
+                if base.startswith("https://") or base.startswith("http://localhost:"):
+                    direct_reply = "رابطك الخاص لفتح مِرقاب صالح لخمس دقائق.\n" + base.rstrip("/") + "/#login=" + portal.ticket(db)
+                else:
+                    direct_reply = "فعّل Generate Domain في إعدادات Networking لخدمة البوت على Railway ثم أعد فتح مِرقاب."
+            elif text.strip() == "/clearbot":
                 with db:
                     queue_cleanup(db, c.chat)
             elif text.split()[:1] == ["/model"]:
@@ -779,6 +818,8 @@ def add_source(db, services, now, c, url):
                 (id,title,url,body,published,seen,suppress_alert,digested,source)
                 VALUES (?,?,?,?,?,?,1,?,?)""", (a["id"], a["title"], a["url"], a["body"],
                     a["published"], a["seen"], int(old), title))
+            if a.get("image_url"):
+                db.execute("UPDATE articles SET image_url=? WHERE id=?", (a["image_url"], a["id"]))
     return "✅ أضفت المصدر: " + title + f". وجدت {len(articles)} خبرًا في التغذية. سيشارك في المراقبة والموجزات."
 
 
@@ -841,6 +882,8 @@ def run(c, once=False):
     services = Services(c)
     services.db = db
     with single_instance(c.database):
+        if not once:
+            portal.serve(c.database, int(os.getenv("PORT", "8080")))
         LOG.info("Bot started; morning=%s night=%s UTC%+g", c.morning, c.night, c.offset)
         LOG.info("Release: news-response-fix-1; Telegram polling enabled")
         try:

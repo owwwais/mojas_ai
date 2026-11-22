@@ -1,3 +1,6 @@
 *
 !bot.py
+!portal.py
+!web/
+!web/**
 !Dockerfile

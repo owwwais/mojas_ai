@@ -9,3 +9,4 @@ __pycache__/
 *token*.txt
 *Token*.txt
 rsshub-service/github-upload/
+.agents/skills/design-taste-frontend/

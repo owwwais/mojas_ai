@@ -5,6 +5,9 @@ services:
     env_file: .env
     environment:
       DATABASE_PATH: /app/data/news.db
+      PORT: 8080
+    ports:
+      - "127.0.0.1:8080:8080"
     volumes:
       - news_data:/app/data
     logging:
