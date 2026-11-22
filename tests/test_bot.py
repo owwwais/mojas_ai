@@ -294,6 +294,32 @@ class BotTests(unittest.TestCase):
         self.command()
         self.assertIn('Gemini', self.s.sent[-1])
         self.assertEqual(self.db.execute('SELECT count(*) FROM requested_articles').fetchone()[0], 0)
+        self.assertIn("href=", self.s.sent[-1])
+        self.command(2)
+        self.assertFalse(any("href=" in part for part in self.s.sent[-3:]))
+        self.now += timedelta(minutes=2)
+        self.s.fail_ai = False
+        self.command(3)
+        self.assertIn("href=", self.s.sent[-3])
+
+    def test_payment_required_defers_ai_but_delivers_scheduled_headlines(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from bot import GeminiError, gemini_http_error
+        err = HTTPError("https://example.org", 402, "", {}, BytesIO(b"{}"))
+        self.assertEqual(gemini_http_error(err).code, "billing")
+        self.s.items = [self.article()]
+        ingest(self.db, self.s, self.now, self.c)
+        with patch.object(self.s, "analyze_batch", side_effect=GeminiError("billing", 600)):
+            analyze_pending(self.db, self.s, self.now, self.c)
+        later = self.now + timedelta(minutes=2)
+        make_digest(self.db, later, self.c)
+        make_digest(self.db, later, self.c)
+        deliver(self.db, self.s)
+        self.assertEqual(len(self.s.sent), 1)
+        self.assertIn("href=", self.s.sent[0])
+        self.assertIn("الفوترة", self.s.sent[0])
+        self.assertEqual(self.db.execute("SELECT digested FROM articles").fetchone()[0], 0)
 
     def receive(self, text, uid=1, owner=123):
         self.c.chat = "123"

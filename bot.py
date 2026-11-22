@@ -237,7 +237,7 @@ def gemini_http_error(error):
         return GeminiError("quota", max(30, min(86400, seconds)))
     if b"location is not supported" in detail or b"region is not supported" in detail:
         return GeminiError("region", 600)
-    if b"billing" in detail or b"free tier is not available" in detail:
+    if error.code == 402 or b"billing" in detail or b"free tier is not available" in detail:
         return GeminiError("billing", 600)
     if error.code in (401, 403) or b"api_key_invalid" in detail or b"api key" in detail:
         return GeminiError("key_denied", 600)
@@ -360,6 +360,17 @@ class NewsMessage(str):
     pass
 
 
+class PendingHeadlines(NewsMessage):
+    def __new__(cls, rows, warning):
+        lines = ["عناوين المصادر بانتظار تصنيف Gemini", warning]
+        for row in rows:
+            lines.append("• " + escape(row["title"][:240]) + ' — <a href="' +
+                         escape(row["url"], quote=True) + '">' + escape(row["source"][:60]) + '</a>')
+        message = super().__new__(cls, "\n".join(lines))
+        message.article_ids = [r["id"] for r in rows]
+        return message
+
+
 def article_message(row, urgent=False):
     heading = "🚨 عاجل بحسب المصدر" if urgent else "📰 خبر"
     return NewsMessage(heading + "\n" + escape(row["title"]) + "\n" +
@@ -461,6 +472,7 @@ def database(path):
       id TEXT PRIMARY KEY, text TEXT NOT NULL, sent INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS alerts (event_key TEXT PRIMARY KEY, created REAL);
     CREATE TABLE IF NOT EXISTS requested_articles (article_id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS requested_previews (article_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS jobs (
       id INTEGER PRIMARY KEY, state TEXT NOT NULL DEFAULT 'queued',
       status_id INTEGER, stage TEXT NOT NULL DEFAULT '⏳ استلمت طلبك؛ سأجمع الأخبار وأحللها الآن. لا حاجة لتكرار الطلب.');
@@ -761,6 +773,14 @@ def check_generation(config, model):
     return Services(config).analyze_batch([sample], {}, model)[0]
 
 
+def pending_headlines(db, now, c, manual=False):
+    unseen = " AND id NOT IN (SELECT article_id FROM requested_previews)" if manual else ""
+    return db.execute("""SELECT id,title,source,url FROM articles WHERE analysis IS NULL
+        AND COALESCE(published,seen) BETWEEN ? AND ?""" + unseen +
+        " ORDER BY COALESCE(published,seen) DESC LIMIT 3",
+        (now.timestamp()-c.lookback*3600, now.timestamp())).fetchall()
+
+
 def make_digest(db, now, c):
     slot, label = latest_slot(now, c)
     if get_meta(db, "initialized") is None or get_meta(db, "last_slot") == slot.isoformat():
@@ -770,7 +790,9 @@ def make_digest(db, now, c):
     if not rows and get_meta(db, "ai_state") in AI_STATUS and get_meta(db, "ai_state") != "ok":
         if db.execute("SELECT 1 FROM articles WHERE digested=0 AND analysis IS NULL LIMIT 1").fetchone():
             with db:
-                enqueue(db, f"digest-wait:{slot.isoformat()}", "تأخر تحليل الموجز. " + warning)
+                pending = pending_headlines(db, now, c)
+                enqueue(db, f"digest-wait:{slot.isoformat()}", PendingHeadlines(pending, warning)
+                        if pending else "تأخر تحليل الموجز. " + warning)
             return
     with db:
         for index, msg in enumerate(digest_sections(rows, label, warning)):
@@ -822,15 +844,9 @@ def requested_digest(db, services, now, c, progress=None):
     if failures == ["all"]:
         warning = "تعذر تحديث المصادر. أعرض الأخبار المحفوظة. " + warning
     if not rows:
-        pending = db.execute("""SELECT title,source,url FROM articles WHERE analysis IS NULL
-            AND COALESCE(published,seen) BETWEEN ? AND ? ORDER BY COALESCE(published,seen) DESC LIMIT 3""",
-            (now.timestamp()-c.lookback*3600, now.timestamp())).fetchall()
+        pending = pending_headlines(db, now, c, manual=True)
         if pending:
-            lines = ["عناوين المصادر بانتظار تصنيف Gemini", warning]
-            for row in pending:
-                lines.append("• " + escape(row["title"][:240]) + ' — <a href="' +
-                             escape(row["url"], quote=True) + '">' + escape(row["source"][:60]) + '</a>')
-            return NewsMessage("\n".join(lines)), []
+            return PendingHeadlines(pending, warning), []
     return digest_sections(rows, "آخر المستجدات", warning), [r["id"] for r in rows]
 
 
@@ -995,6 +1011,9 @@ def process_requests(db, services, now, c):
                 enqueue(db, f"request:{uid}:{index}", item)
         else:
             enqueue(db, f"request:{uid}", response)
+            if isinstance(response, PendingHeadlines):
+                db.executemany("INSERT OR IGNORE INTO requested_previews VALUES (?)",
+                               [(i,) for i in response.article_ids])
         db.executemany("INSERT OR IGNORE INTO requested_articles VALUES (?)", [(i,) for i in ids])
         if ids:
             set_meta(db, "source_ids", json.dumps(ids))
@@ -1106,6 +1125,12 @@ def run(c, once=False):
     services.db = db
     with single_instance(c.database):
         with db:
+            # A corrected key or model should take effect immediately after a redeploy.
+            identity = sha256((c.key + "\n" + active_model(db, c)).encode()).hexdigest()
+            if get_meta(db, "ai_configuration") != identity:
+                set_meta(db, "ai_configuration", identity)
+                set_meta(db, "ai_retry", 0)
+                db.execute("UPDATE articles SET attempts=0,retry_at=0 WHERE analysis IS NULL")
             set_meta(db, "ai_state", "starting" if c.key else "missing_key")
         if not once:
             portal.serve(c.database, int(os.getenv("PORT", "8080")))
