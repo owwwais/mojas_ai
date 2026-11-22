@@ -49,6 +49,9 @@ class FakeServices:
             raise RuntimeError("offline")
         return analysis()
 
+    def analyze_batch(self, articles, events, model):
+        return [validate_analysis(self.analyze(row)) for row in articles]
+
     def send(self, text):
         if self.fail_send:
             raise RuntimeError("offline")
@@ -138,6 +141,26 @@ class BotTests(unittest.TestCase):
         analyze_pending(self.db, self.s, self.now + timedelta(minutes=2), self.c)
         self.assertIsNotNone(self.db.execute("SELECT analysis FROM articles").fetchone()[0])
 
+    def test_batch_matches_out_of_order_ids_and_shared_quota_backoff(self):
+        from bot import GeminiError, Services
+        self.s.items = [self.article(str(i)) for i in range(4)]
+        ingest(self.db, self.s, self.now, self.c)
+        self.c.key = "test"
+        service = Services(self.c)
+        items = [dict(analysis(), id=i, summary=str(i)) for i in reversed(range(4))]
+        response = {"candidates": [{"content": {"parts": [{"text": json.dumps(items)}]}}]}
+        with patch("bot.request", side_effect=GeminiError("quota", 90)) as call:
+            analyze_pending(self.db, service, self.now, self.c)
+            analyze_pending(self.db, service, self.now + timedelta(seconds=30), self.c)
+            self.assertEqual(call.call_count, 1)
+        self.assertEqual(get_meta(self.db, "ai_state"), "quota")
+        with patch("bot.request", return_value=json.dumps(response).encode()) as call:
+            result = service.analyze_batch([{"id":i} for i in range(4)], {}, self.c.model)
+            self.assertEqual([i["summary"] for i in result], ["0","1","2","3"])
+            self.assertEqual(call.call_count, 1)
+        with patch("bot.request", return_value=b'{"candidates":[]}'), self.assertRaises(GeminiError):
+            service.analyze_batch([{"id":0}], {}, self.c.model)
+
     def test_digest_survives_restart_without_duplicates(self):
         self.s.items = [self.article()]
         ingest(self.db, self.s, self.now, self.c)
@@ -193,7 +216,7 @@ class BotTests(unittest.TestCase):
 
     def test_model_change_is_validated_and_persistent(self):
         self.c.key = "example"
-        with patch("bot.request", return_value=b'{"supportedGenerationMethods":["generateContent"]}'):
+        with patch("bot.check_generation", return_value=analysis()):
             self.receive("/model gemini-test")
         self.assertEqual(get_meta(self.db, "gemini_model"), "gemini-test")
         with patch("bot.request", side_effect=RuntimeError):

@@ -67,7 +67,17 @@ def news(db):
         item["image"] = item["image"] or row["image_url"]
         if not any(s["name"] == row["source"] for s in item["sources"]):
             item["sources"].append(dict(name=row["source"], url=row["url"]))
-    return list(groups.values())
+    items = list(groups.values())
+    state = db.execute("SELECT value FROM meta WHERE key='ai_state'").fetchone()
+    if state and state[0] not in ("ok", "starting"):
+        for row in db.execute("""SELECT * FROM articles WHERE analysis IS NULL
+                AND COALESCE(published,seen) BETWEEN ? AND ?
+                ORDER BY COALESCE(published,seen) DESC LIMIT 3""", (time.time()-86400, time.time())):
+            items.append(dict(title=row["title"], summary="", category="pending", urgent=False,
+                              date=row["published"] or row["seen"], image=row["image_url"],
+                              sources=[dict(name=row["source"], url=row["url"])]))
+        items.sort(key=lambda item: item["date"], reverse=True)
+    return items
 
 
 def serve(path, port):
@@ -109,6 +119,15 @@ def serve(path, port):
 
         def do_GET(self):
             resource = urlsplit(self.path).path
+            if resource == "/health/ai":
+                # A passive observation of the worker. Polling never invokes Google or reveals articles.
+                with closing(sqlite3.connect(path, timeout=5)) as db:
+                    info = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('ai_state','ai_verified_by')"))
+                state = info.get("ai_state", "starting")
+                body = {"state": state}
+                if state == "ok":
+                    body["verified_by"] = info.get("ai_verified_by")
+                return self.reply(200 if state == "ok" else 503, json.dumps(body).encode())
             if resource == "/api/news":
                 cookie = SimpleCookie()
                 try:

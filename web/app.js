@@ -36,7 +36,7 @@ function articleCard(item, first) {
   }
   const copy = element('div', '', 'copy');
   const meta = element('div', '', 'meta');
-  meta.append(element('span', categories[item.category], 'tag'));
+  meta.append(element('span', categories[item.category] || 'بانتظار التصنيف', 'tag'));
   if (item.urgent) meta.append(element('b', 'عاجل', 'urgent'));
   const date = new Date(item.date * 1000);
   const time = element('time', stamp.format(date));
