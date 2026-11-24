@@ -3,9 +3,12 @@ const categories = { all: 'الكل', urgent: 'عاجل', good: 'أخبار سا
 const stamp = new Intl.DateTimeFormat('ar-YE', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Riyadh' });
 const numbers = new Intl.NumberFormat('ar-YE');
 let items = [], filter = 'all', installPrompt, busy = false;
+const pollInterval = 30_000;
+let pollTimer, expiryTimer, clockOffset = 0, awaitingLogin = false;
 let pending = new URLSearchParams(location.hash.slice(1)).get('login');
 if (pending) history.replaceState(null, '', location.pathname + location.search);
-byId('date').textContent = new Intl.DateTimeFormat('ar-YE', { dateStyle: 'full', timeZone: 'Asia/Riyadh' }).format(new Date());
+const day = new Intl.DateTimeFormat('ar-YE', { dateStyle: 'full', timeZone: 'Asia/Riyadh' });
+byId('date').textContent = day.format(new Date());
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -77,23 +80,46 @@ function notice(title, message, login = false) {
   byId('loginForm').hidden = !login;
   byId('reader').hidden = true;
 }
+function expireCards() {
+  clearTimeout(expiryTimer);
+  const now = Date.now() + clockOffset;
+  const expiry = item => (item.expires_at ?? item.date + 86400) * 1000;
+  const current = items.filter(item => expiry(item) > now);
+  if (current.length !== items.length) {
+    items = current;
+    render();
+  }
+  if (items.length && !document.hidden) {
+    expiryTimer = setTimeout(expireCards, Math.ceil(Math.min(...items.map(expiry)) - now));
+  }
+}
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  if (!document.hidden && !awaitingLogin) pollTimer = setTimeout(refresh, pollInterval);
+}
 async function refresh() {
   if (busy) return;
   busy = true;
   byId('refresh').disabled = true;
   byId('loginForm').querySelector('button').disabled = true;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
   try {
     let expired = false;
     if (pending) {
-      const result = await fetch('/api/login', { method: 'POST', body: pending });
+      const result = await fetch('/api/login', { method: 'POST', body: pending, signal: controller.signal });
       if (!result.ok && ![400,401].includes(result.status)) throw Error();
       expired = !result.ok;
       pending = null;
       byId('loginLink').value = '';
     }
     // A used link can still open a reader whose session is valid.
-    const response = await fetch('/api/news', { cache: 'no-store' });
+    const response = await fetch('/api/news', { cache: 'no-store', signal: controller.signal });
     if (response.status === 401) {
+      awaitingLogin = true;
+      items = [];
+      render();
+      clearTimeout(expiryTimer);
       notice(expired ? 'رابط الدخول غير صالح' : 'افتح نشرتك الخاصة',
         expired ? 'انتهت صلاحية الرابط أو استُخدم من قبل. أرسل /web للبوت وافتح الرابط الجديد خلال خمس دقائق.'
                 : 'أرسل /web في محادثتك الخاصة مع البوت، ثم افتح رابط مِرقاب أو الصقه هنا.', true);
@@ -101,18 +127,34 @@ async function refresh() {
       return;
     }
     if (!response.ok) throw Error();
-    items = await response.json();
-    render();
+    const latest = await response.json();
+    const serverTime = Date.parse(response.headers.get('Date'));
+    if (Number.isFinite(serverTime)) clockOffset = serverTime - Date.now();
+    byId('date').textContent = day.format(new Date(Date.now() + clockOffset));
+    if (byId('reader').hidden || JSON.stringify(latest) !== JSON.stringify(items)) {
+      items = latest;
+      render();
+    }
+    expireCards();
+    awaitingLogin = false;
+    byId('syncStatus').hidden = true;
     byId('reader').hidden = false;
     byId('notice').hidden = true;
     byId('refresh').hidden = false;
   } catch {
-    notice('تعذّر الاتصال بالنشرة', 'تحقق من الاتصال واضغط «تحديث النشرة» لإعادة المحاولة.');
+    if (byId('reader').hidden) {
+      notice('تعذّر الاتصال بالنشرة', 'ستُعاد المحاولة تلقائيًا عند عودة الاتصال.');
+    } else {
+      byId('syncStatus').hidden = false;
+      expireCards();
+    }
     byId('refresh').hidden = false;
   } finally {
+    clearTimeout(timeout);
     busy = false;
     byId('refresh').disabled = false;
     byId('loginForm').querySelector('button').disabled = false;
+    schedulePoll();
   }
 }
 byId('loginForm').onsubmit = event => {
@@ -122,6 +164,7 @@ byId('loginForm').onsubmit = event => {
     const token = new URLSearchParams(url.hash.slice(1)).get('login');
     if (url.origin !== location.origin || !/^[A-Za-z0-9_-]{43}$/.test(token || '')) throw Error();
     pending = token;
+    awaitingLogin = false;
     refresh();
   } catch {
     notice('تحقّق من الرابط', 'الصق رابط الدخول الكامل الذي أرسله البوت لهذا الموقع.', true);
@@ -129,6 +172,20 @@ byId('loginForm').onsubmit = event => {
   }
 };
 byId('refresh').onclick = refresh;
+function resume() {
+  if (!document.hidden && !awaitingLogin) {
+    expireCards();
+    refresh();
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    clearTimeout(pollTimer);
+    clearTimeout(expiryTimer);
+  } else resume();
+});
+window.addEventListener('online', resume);
+window.addEventListener('pageshow', event => { if (event.persisted) resume(); });
 refresh();
 window.addEventListener('beforeinstallprompt', event => {
   event.preventDefault();

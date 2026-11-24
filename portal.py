@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ASSETS = Path(__file__).with_name("web")
+NEWS_LIFETIME = 24 * 60 * 60
 TYPES = {"index.html":"text/html", "app.css":"text/css", "app.js":"text/javascript",
          "sw.js":"text/javascript", "manifest.webmanifest":"application/manifest+json",
          "icon192.png":"image/png", "icon512.png":"image/png",
@@ -54,27 +55,30 @@ def ticket(db):
 
 
 def news(db):
+    now = time.time()
+    window = (now - NEWS_LIFETIME, now)
     groups = {}
-    for row in db.execute("""SELECT * FROM articles WHERE analysis IS NOT NULL
-            ORDER BY COALESCE(published,seen) DESC LIMIT 500"""):
+    for row in db.execute("""SELECT *, COALESCE(published,seen) AS stamp FROM articles
+            WHERE analysis IS NOT NULL AND COALESCE(published,seen)>? AND COALESCE(published,seen)<=?
+            ORDER BY stamp DESC, id LIMIT 500""", window):
         a = json.loads(row["analysis"])
         if not a.get("relevant"):
             continue
         key = a["event_key"].strip()
         item = groups.setdefault(key, dict(title=row["title"], summary=a["summary"], category=a["category"],
-            urgent=False, date=row["published"] or row["seen"], image=None, sources=[]))
+            urgent=False, date=row["stamp"], expires_at=row["stamp"] + NEWS_LIFETIME, image=None, sources=[]))
         item["urgent"] |= bool(a.get("urgent"))
         item["image"] = item["image"] or row["image_url"]
         if not any(s["name"] == row["source"] for s in item["sources"]):
             item["sources"].append(dict(name=row["source"], url=row["url"]))
     items = list(groups.values())
     state = db.execute("SELECT value FROM meta WHERE key='ai_state'").fetchone()
-    if state and state[0] not in ("ok", "starting"):
-        for row in db.execute("""SELECT * FROM articles WHERE analysis IS NULL
-                AND COALESCE(published,seen) BETWEEN ? AND ?
-                ORDER BY COALESCE(published,seen) DESC LIMIT 3""", (time.time()-86400, time.time())):
+    if not items or (state and state[0] not in ("ok", "starting")):
+        for row in db.execute("""SELECT *, COALESCE(published,seen) AS stamp FROM articles WHERE analysis IS NULL
+                AND COALESCE(published,seen)>? AND COALESCE(published,seen)<=?
+                ORDER BY stamp DESC, id LIMIT 3""", window):
             items.append(dict(title=row["title"], summary="", category="pending", urgent=False,
-                              date=row["published"] or row["seen"], image=row["image_url"],
+                              date=row["stamp"], expires_at=row["stamp"] + NEWS_LIFETIME, image=row["image_url"],
                               sources=[dict(name=row["source"], url=row["url"])]))
         items.sort(key=lambda item: item["date"], reverse=True)
     return items

@@ -471,6 +471,7 @@ def database(path):
       id TEXT PRIMARY KEY, title TEXT, url TEXT, body TEXT, published REAL, seen REAL,
       analysis TEXT, suppress_alert INTEGER DEFAULT 0, digested INTEGER DEFAULT 0,
       attempts INTEGER DEFAULT 0, retry_at REAL DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS articles_news_time ON articles(COALESCE(published,seen) DESC, id);
     CREATE TABLE IF NOT EXISTS outbox (
       id TEXT PRIMARY KEY, text TEXT NOT NULL, sent INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS alerts (event_key TEXT PRIMARY KEY, created REAL);

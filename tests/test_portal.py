@@ -12,6 +12,34 @@ import portal
 
 
 class PortalTests(unittest.TestCase):
+    def test_reader_uses_rolling_publication_window_for_all_cards(self):
+        now = 2_000_000_000
+        cutoff = now - 86400
+        analysis = json.dumps(dict(relevant=True, event_key="shared", summary="ملخص", category="normal"))
+        with TemporaryDirectory() as directory:
+            db = bot.database(Path(directory)/"test.db")
+            try:
+                bot.set_meta(db, "ai_state", "quota")
+                db.executemany("""INSERT INTO articles (id,title,url,source,published,seen,analysis)
+                                 VALUES (?,?, 'https://example.org', ?,?,?,?)""", [
+                    (name, name, name, published, seen, result) for name, published, seen, result in [
+                        ("expired", cutoff, now, analysis), ("fresh", cutoff+5, now, analysis),
+                        ("future", now+5, now, analysis), ("pending", None, now-10, None),
+                        ("expired_pending", None, cutoff-1, None)]])
+                with patch("portal.time.time", return_value=now):
+                    pending, fresh = portal.news(db)
+                self.assertEqual([pending["title"], fresh["title"]], ["pending", "fresh"])
+                self.assertEqual(fresh["expires_at"], now+5)
+                self.assertEqual([src["name"] for src in fresh["sources"]], ["fresh"])
+                bot.set_meta(db, "ai_state", "ok")
+                with patch("portal.time.time", return_value=now+5):
+                    self.assertEqual([r["title"] for r in portal.news(db)], ["future"])
+                db.execute("DELETE FROM articles WHERE analysis IS NOT NULL")
+                with patch("portal.time.time", return_value=now):
+                    self.assertEqual([r["title"] for r in portal.news(db)], ["pending"])
+            finally:
+                db.close()
+
     def test_public_origin(self):
         cases = (
             ({}, "https://mojasai-production.up.railway.app"),
